@@ -1,5 +1,5 @@
 /*
-çiçek - v3.4.5
+çiçek - v3.5.0
 
 Written by Federico Pereiro (fpereiro@gmail.com) and released into the public domain.
 
@@ -41,6 +41,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
 
    cicek.options = {
       headers: {},
+      busboy: {},
       cookieSecret: null,
       log: {
          body: false,
@@ -58,9 +59,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
    // *** HELPER FUNCTIONS ***
 
    cicek.pseudorandom = function (length) {
-      return dale.go (crypto.pseudoRandomBytes (24), function (v) {
-         return ('0' + v.toString (16)).slice (-2);
-      }).join ('').slice (0, length || 12);
+      return crypto.pseudoRandomBytes (24).toString ('hex').slice (0, length || 12);
    }
 
    cicek.stop = function (fun, rules) {
@@ -116,10 +115,17 @@ Please refer to readme.md to read the annotated source (but not yet!).
       dale.go (dale.times (cpus), spawn);
 
       cluster.on ('exit', function (worker, code, signal) {
+         if (cicek.closing) return;
          cicek.log (['error', 'worker died', {workerId: worker.id, code: code, signal: signal}]);
          onerror ? onerror (worker, code, signal) : spawn ()
       });
 
+   }
+
+   cicek.close = function (server, cb) {
+      cicek.closing = true;
+      if (cicek.options.cluster && cicek.isMaster) return cluster.disconnect (cb);
+      server.close (cb);
    }
 
    // *** LOGGING ***
@@ -245,14 +251,14 @@ Please refer to readme.md to read the annotated source (but not yet!).
          if (! v) return;
          v = v.split ('=');
          var name = v [0];
-         var value = v.slice (1).join ('=').slice (1, -1);
+         var value = v.slice (1).join ('=').replace (/^"(.*)"$/, '$1');
          if (cicek.options.cookieSecret) {
             var signature = value.split ('.').slice (-1) [0];
             value         = value.split ('.').slice (0, -1).join ('.');
             var hmac = crypto.createHmac ('sha256', cicek.options.cookieSecret);
             hmac.update (value);
             var digest = hmac.digest ('base64').replace (/=/g, '');
-            if (signature !== digest) return cicek.log (['error', 'Invalid signature in cookie', {name: name, value: value, digest: digest, signature: signature}]);
+            if (signature !== digest) return cicek.log (['error', 'Invalid signature in cookie', {name: name, value: value, signature: signature}]);
          }
          output [name] = value;
       });
@@ -380,7 +386,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
 
          captures.sort (function (a, b) {return a [0] > b [0]});
          path = cicek.escape (path, '*?+()|'.split (''));
-         regex = '^' + path.replace (matchParameter, '\/([^()\/]+)') + '$';
+         regex = '^' + path.replace (matchParameter, '\/([^()\/]+)') + (path === '\\/' ? '' : '\\/?') + '$';
          regex = regex.replace (/\*/g, '.*');
          try {
             regex = new RegExp (regex);
@@ -400,9 +406,10 @@ Please refer to readme.md to read the annotated source (but not yet!).
       if (cicek.stop ('çiçek listen', [
          ['options', options, 'object'],
          function () {return [
-            ['options keys', dale.keys (options), ['port', 'https'], 'eachOf', teishi.test.equal],
+            ['options keys', dale.keys (options), ['port', 'host', 'https'], 'eachOf', teishi.test.equal],
             ['options.port', options.port, 'integer'],
             ['options.port', options.port, {min: 1, max: 65535}, teishi.test.range],
+            ['options.host',  options.host,  ['string',   'undefined'], 'oneOf'],
             ['options.https', options.https, ['object',   'undefined'], 'oneOf'],
             [options.https !== undefined, [function () {return [
                ['options.https.key',  options.https.key,  'string'],
@@ -426,13 +433,15 @@ Please refer to readme.md to read the annotated source (but not yet!).
       }, requestListener);
       else               server = http.createServer (requestListener);
 
-      server.listen (options.port, function () {
-         cicek.log (['start', 'cicek', 'listening in port', options.port]);
+      server.listen (options.port, options.host, function () {
+         cicek.log (['start', 'cicek', 'listening in port', options.port].concat (options.host ? ['host', options.host] : []));
          if (cb) cb (server);
       });
 
-      server.on ('clientError', function (error) {
-         cicek.log (['error', 'client error', error.toString (), error.code, error.stack]);
+      server.on ('clientError', function (error, socket) {
+         if (error.code !== 'ECONNRESET') cicek.log (['error', 'client error', error.toString (), error.code, error.stack]);
+         if (socket.writable) socket.end ('HTTP/1.1 400 Bad Request\r\n\r\n');
+         else socket.destroy ();
       });
 
       return server;
@@ -459,22 +468,21 @@ Please refer to readme.md to read the annotated source (but not yet!).
       }
 
       try {
-         response.log.url = request.url = decodeURIComponent (request.url);
+         response.log.rawurl = request.rawurl = request.url;
+         var queryMatch = request.url.match (/\?.+$/g);
+         response.log.url = request.url = decodeURIComponent (request.url.replace (/\?.*$/, ''));
+         if (queryMatch) {
+            try {
+               decodeURIComponent (queryMatch [0]);
+               request.data.query = query.parse (queryMatch [0].slice (1));
+            }
+            catch (error) {
+               return cicek.reply (response, 400, 'Invalid query string: ' + queryMatch);
+            }
+         }
       }
       catch (error) {
          return cicek.reply (response, 400, 'Invalid URL: ' + request.url);
-      }
-
-      // http://stackoverflow.com/a/2924187
-      if (request.url.match (/\?/)) {
-         try {
-            request.data.query = query.parse (request.url.match (/\?[^#]+/g) [0].slice (1));
-            response.log.rawurl = request.rawurl = request.url;
-            response.log.url    = request.url    = request.url.replace (/\?[^#]+/g, '');
-         }
-         catch (error) {
-            return cicek.reply (response, 400, 'Invalid query string: ' + request.data.query);
-         }
       }
 
       if (request.headers.cookie) request.data.cookie = cicek.cookie.read (request.headers.cookie);
@@ -607,13 +615,15 @@ Please refer to readme.md to read the annotated source (but not yet!).
       var errorCb = function (errorType, errorCode) {
          return function (error) {
             cicek.log (['error', 'multipart error'].concat ([errorType + ':', request.headers, error.toString (), error.stack]));
-            if (! Error) cicek.reply (response, errorCode || 400, error);
+            if (! Error) cicek.reply (response, errorCode || 400, {error: errorType});
             Error = true;
          }
       }
 
       try {
-         var busboy = new Busboy ({headers: request.headers});
+         var options = teishi.copy (type (cicek.options.busboy) === 'function' ? cicek.options.busboy (request) : cicek.options.busboy);
+         options.headers = request.headers;
+         var busboy = new Busboy (options);
       }
       catch (error) {
          return errorCb ('Invalid headers sent') (error);
@@ -631,7 +641,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
       busboy.on ('file', function (field, file, value, encoding, mimetype) {
 
          files++;
-         var filename = path.join ((os.tmpdir || os.tmpDir) (), cicek.pseudorandom (24) + '_' + value);
+         var filename = path.join ((os.tmpdir || os.tmpDir) (), cicek.pseudorandom (24) + '_' + path.basename (value));
          if (request.data.files [field]) {
             if (type (request.data.files [field]) === 'string') request.data.files [field] = [request.data.files [field], filename];
             else                                                request.data.files [field].push (filename);
@@ -641,6 +651,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
          var save = fs.createWriteStream (filename);
 
          save.on ('finish', function () {
+            if (Error) return fs.unlink (filename, function () {});
             if (--files === 0 && ! Error && Finish) {
                cicek.log (['requestContent', response.log]);
                route [2].apply (route [2], [request, response].concat (route.slice (3)));
@@ -649,6 +660,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
 
          save.on ('error', errorCb ('çiçek FS error', 500));
          file.on ('error', errorCb ('Busboy file error'));
+         file.on ('limit', function () {errorCb ('File too large', 413) ('File exceeds limits.fileSize')});
 
          file.pipe (save);
       });
@@ -677,32 +689,40 @@ Please refer to readme.md to read the annotated source (but not yet!).
       var contentType = type (arguments [arg]) === 'string'  ? arguments [arg]   : undefined;
       var apres;
 
+      if (response.replied || response.headersSent || ! response.connection || ! response.connection.writable) {
+         if (response.connection && response.connection.writable) cicek.log (['error', 'cicek.reply called on a response that was already replied to', response.log && response.log.id]);
+         return false;
+      }
+
       if (teishi.stop ('cicek.reply', [
-         ['response.connection', response.connection, [undefined, null], 'oneOf', teishi.test.notEqual],
-         function () {return ['response.connection.writable', response.connection.writable, true, teishi.test.equal]},
          ['HTTP status code', code, cicek.http.codes, 'oneOf', teishi.test.equal],
          ['HTTP response header value', headers, ['string', 'integer', 'boolean'], 'eachOf'],
          // http://stackoverflow.com/questions/5251824/sending-non-ascii-text-in-http-post-header
          // http://stackoverflow.com/questions/3203190/regex-any-ascii-character
          dale.go (headers, function (v) {
             if (! v.match) return [];
-            return ['HTTP response header string value', v, /^[\x00-\x7F]+/, teishi.test.match];
+            return ['HTTP response header string value', v, /^[\x20-\x7E\t]*$/, teishi.test.match];
          }),
       ], function (error) {
          cicek.log (['error', 'cicek.reply validation error', error]);
          if (response && response.connection && response.connection.writable) cicek.reply (response, 500, {error: error}, {'content-type': 'text/plain; charset=utf-8'});
       })) return false;
+      response.replied = true;
 
       if (! body && body !== 0) body = '';
-      var bodyType = type (body);
+      var bodyType = Buffer.isBuffer (body) ? 'buffer' : type (body);
 
-      if (bodyType === 'object' || bodyType === 'array') {
+      if (bodyType === 'buffer') {
+         if (headers ['content-type'] === undefined) headers ['content-type'] = 'application/octet-stream';
+      }
+      else if (bodyType === 'object' || bodyType === 'array') {
          var JSON = teishi.str (body);
          if (JSON === false) return cicek.reply (response, 500, {error: 'Server attempted to serve invalid JSON: ' + body});
+         var original = body;
          body = JSON;
          if (headers ['content-type'] === undefined) headers ['content-type'] = 'application/json';
       }
-      if (bodyType !== 'string') body += '';
+      if (bodyType !== 'string' && bodyType !== 'buffer') body += '';
 
       if (contentType) headers ['content-type'] = mime.lookup (contentType) + '; charset=utf-8';
 
@@ -711,7 +731,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
          body = cached ? '' : compressed;
          response.log.code            = code;
          response.log.responseHeaders = headers;
-         response.log.responseBody    = uncompressed;
+         response.log.responseBody    = original && ! cached ? original : (Buffer.isBuffer (uncompressed) ? '[BUFFER OMITTED, ' + uncompressed.length + ' bytes]' : uncompressed);
 
          response.writeHead (code, headers);
          response.end (body);
@@ -729,7 +749,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
    }
 
    cicek.cache = function (method, body, reqHeaders, resHeaders, code) {
-      if (method === 'post') return;
+      if (method !== 'get' && method !== 'head') return;
       if (resHeaders.etag === false) delete resHeaders.etag;
       else if (resHeaders.etag === undefined) resHeaders.etag = cicek.etag (body, true);
       return reqHeaders ['if-none-match'] && reqHeaders ['if-none-match'] === resHeaders.etag && code === 200;
@@ -747,7 +767,7 @@ Please refer to readme.md to read the annotated source (but not yet!).
       if (! encoding || ! encoding.match ('gzip')) return outro (null, content, content);
 
       resHeaders ['content-encoding'] = 'gzip';
-      if (type (content) === 'string') {
+      if (type (content) === 'string' || Buffer.isBuffer (content)) {
          zlib.gzip (content, function (error, compressed) {
             if (error) return cicek.reply (response, 500, {error: 'Compression error'});
             return outro (null, compressed, content);
@@ -765,30 +785,47 @@ Please refer to readme.md to read the annotated source (but not yet!).
       var arg = 0;
       var request  = arguments [0].writable === undefined ? arguments [arg++] : undefined;
       var response = arguments [arg++];
+      if (! request) request = response.request;
+      if (Buffer.isBuffer (arguments [arg])) return cicek.reply (response, 200, arguments [arg], arguments [arg + 1]);
       var file     = type (arguments [arg]) === 'string'  ? arguments [arg++] : undefined;
+      var absolute = file !== undefined && type (arguments [arg]) !== 'array' && path.resolve (file) === path.normalize (file);
       var paths    = type (arguments [arg]) === 'array'   ? arguments [arg++] : [path.dirname (process.argv [1])];
       var headers  = type (arguments [arg]) === 'object' ? arguments [arg++] : {};
       headers = dale.obj (headers, teishi.copy (cicek.options.headers), function (v, k) {if (v !== undefined) return [k, v]});
       var dots     = arguments [arg] === true             ? true              : false;
 
-      if (cicek.stop ('cicek.file', [
-         ['response.connection', response.connection, undefined, teishi.test.notEqual],
-         function () {return ['response.connection.writable', response.connection.writable, true, teishi.test.equal]},
+      if (response.replied || response.headersSent || ! response.connection || ! response.connection.writable) {
+         if (response.connection && response.connection.writable) cicek.log (['error', 'cicek.file called on a response that was already replied to', response.log && response.log.id]);
+         return false;
+      }
+
+      if (teishi.stop ('cicek.file', [
          [paths !== undefined, [
             ['paths', paths, 'string', 'each'],
             function () {return ['paths length', paths.length, {min: 1}, teishi.test.range]}]
          ],
-         [request === undefined, ['file', file, 'string']]
+         [request === undefined, ['file', file, 'string']],
+         ['HTTP response header value', headers, ['string', 'integer', 'boolean'], 'eachOf'],
+         dale.go (headers, function (v) {
+            if (! v.match) return [];
+            return ['HTTP response header string value', v, /^[\x20-\x7E\t]*$/, teishi.test.match];
+         }),
       ], function (error) {
          cicek.log (['error', 'cicek.file validation error', error]);
          if (response && response.connection && response.connection.writable) cicek.reply (response, 500, {error: error}, {'content-type': 'text/plain; charset=utf-8'});
-      }));
+      })) return false;
 
       if (! file && dots !== true && request.url.match (/\.\./) !== null) return cicek.reply (response, 400, 'No dots (..) allowed in çiçek path, but path is: ' + request.url);
 
       if (file === undefined) file = (request.data.params && request.data.params ['0']) || request.url;
+      if (file.indexOf ('\0') !== -1) return cicek.reply (response, 400, 'Invalid path.');
 
       var outro = function (cached, stream) {
+         if (response.replied || response.headersSent) {
+            if (stream) stream.destroy ();
+            return cicek.log (['error', 'cicek.file called on a response that was already replied to', response.log && response.log.id]);
+         }
+         response.replied = true;
          response.log.code            = cached ? 304 : 200;
          response.log.responseBody    = '[FILE OMITTED]';
          response.log.responseHeaders = headers;
@@ -797,17 +834,25 @@ Please refer to readme.md to read the annotated source (but not yet!).
          if (cached) response.end ();
          else stream.pipe (response);
 
-         cicek.apres (response)
+         var done = false, apres = function () {if (! done) {done = true; cicek.apres (response)}};
+         response.on ('finish', apres);
+         response.on ('close', apres);
       }
 
       var counter = 0;
 
       var find = function () {
-         var filepath = path.join (path.dirname (paths [counter] [0] === '/' ? '/' : process.argv [1]), paths [counter], file);
+         var base     = path.resolve (path.dirname (process.argv [1]), paths [counter]);
+         var filepath = absolute ? file : path.join (base, file);
+         if (! absolute && dots !== true && filepath.indexOf (path.join (base, path.sep)) !== 0) return cicek.reply (response, 400, 'Path outside of allowed directories: ' + file);
          fs.stat (filepath, function (error, stats) {
             counter++;
             if (error || stats.isFile () !== true) {
-               if (error && error.code !== 'ENOENT')  return cicek.reply (response, 500, error);
+               // Paths that cannot exist (name too long, a file used as a directory) are not found, not server errors.
+               if (error && ['ENOENT', 'ENAMETOOLONG', 'ENOTDIR'].indexOf (error.code) === -1) {
+                  cicek.log (['error', 'cicek.file stat error', error]);
+                  return cicek.reply (response, 500, {error: 'Error reading file.'});
+               }
                if (counter === paths.length)          return cicek.reply (response, 404, 'File ' + file + ' not found.');
                return find ();
             }
@@ -815,9 +860,17 @@ Please refer to readme.md to read the annotated source (but not yet!).
 
             if (headers ['content-type'] === undefined) headers ['content-type'] = mime.lookup (filepath) + '; charset=utf-8';
 
+            if (cicek.cache (response.request.method, JSON.stringify ([stats.mtime, stats.size]), response.request.headers, headers, 200)) return outro (true);
             var stream = fs.createReadStream (filepath);
-            if (cicek.cache (response.request.method, JSON.stringify ([stats.mtime, stats.size]), response.request.headers, headers, 200)) return outro (true, stream);
-            cicek.compress (response.request.headers, headers, stream, outro, response);
+            stream.on ('error', function (error) {
+               cicek.log (['error', 'cicek.file stream error', error]);
+               if (response.headersSent) return response.destroy ();
+               cicek.reply (response, 500, {error: 'Error reading file.'});
+            });
+            stream.on ('open', function () {
+               cicek.compress (response.request.headers, headers, stream, outro, response);
+            });
+            response.on ('close', function () {stream.destroy ()});
          });
       }
       find ();
